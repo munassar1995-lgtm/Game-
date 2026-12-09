@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>钱庄风云</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;background:#0a0608;
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+    user-select:none;-webkit-user-select:none}
+  #stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  #app{position:relative;width:400px;height:660px;border-radius:22px;overflow:hidden;
+    background:radial-gradient(circle at 50% 30%,#2a1418 0%,#140a0d 65%,#0a0608 100%);
+    box-shadow:0 0 90px rgba(200,80,80,.20);transform-origin:center}
+  #cv{display:block;width:400px;height:660px;touch-action:none}
+  #overlay{position:absolute;inset:0;z-index:9999;background:rgba(5,3,4,.94);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:14px;padding:26px;text-align:center;opacity:0;transition:opacity .25s}
+  #overlay.visible{opacity:1}
+  #overlay.hidden{display:none}
+  .m-icon{font-size:56px}
+  .m-title{color:#ffcf6b;font-size:24px;font-weight:800;letter-spacing:1px}
+  .m-text{color:#d9c4a4;font-size:15px;line-height:1.75;max-width:310px}
+  .m-note{color:#8a7563;font-size:12px;margin-top:4px;line-height:1.6;max-width:310px}
+  .m-stats{color:#ffcf6b;font-size:16px;font-weight:700;margin:4px 0}
+  .m-btn{width:290px;padding:14px;border-radius:12px;
+    border:1px solid rgba(255,200,120,.28);background:rgba(255,200,120,.07);
+    color:#e8d2ae;font-size:15px;font-weight:700;cursor:pointer;font-family:inherit;
+    transition:transform .1s}
+  .m-btn.primary{background:linear-gradient(180deg,#d9a13a,#a86f14);
+    border-color:#ffd98a;color:#1a0d05;box-shadow:0 4px 18px rgba(220,160,50,.35)}
+  .m-btn:active{transform:translateY(1px)}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="app">
+    <canvas id="cv"></canvas>
+    <div id="overlay" class="hidden"></div>
+  </div>
+</div>
+<script>
+(function(){
+'use strict';
+
+const W = 400, H = 660;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const overlay = document.getElementById('overlay');
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+cv.width = W * DPR;
+cv.height = H * DPR;
+cv.style.width = W + 'px';
+cv.style.height = H + 'px';
+ctx.scale(DPR, DPR);
+
+/* ============ 数据 ============ */
+const CUSTOMERS = {
+  depositor:  { emoji:'💰', name:'存款人', vault:+2, coins:1,  desk:'deposit' },
+  borrower:   { emoji:'📝', name:'借款人', vault:-2, coins:3,  desk:'loan' },
+  exchanger:  { emoji:'🔄', name:'兑换人', vault:+1, coins:2,  desk:'exchange' },
+  collector:  { emoji:'⚠️', name:'讨债人', vault:-4, coins:0,  desk:'loan' },
+  vip:        { emoji:'👑', name:'贵客',   vault:+2, coins:10, desk:'deposit' },
+  counterfeit:{ emoji:'💸', name:'假币',   vault:0,  coins:2,  desk:'reject' }
+};
+
+const DESKS = [
+  { id:'deposit',  emoji:'🏦', name:'存款', x:0,   w:100, color:'#d4a017' },
+  { id:'loan',     emoji:'📜', name:'贷款', x:100, w:100, color:'#8b6f47' },
+  { id:'exchange', emoji:'💱', name:'兑换', x:200, w:100, color:'#4a7c59' },
+  { id:'reject',   emoji:'🚫', name:'拒绝', x:300, w:100, color:'#8b3a3a' }
+];
+
+/* 布局区域 */
+const HUD_H = 56;
+const VAULT_Y = 56, VAULT_H = 130;
+const LANE_Y = 186, LANE_H = 200;
+const LANE_CY = LANE_Y + LANE_H / 2;
+const DESK_Y = 520, DESK_H = 140;
+
+const VAULT_MAX = 15;
+const VAULT_START = 7;
+
+const PHASES = [
+  { time:0,  interval:2.0, speed:100 },
+  { time:15, interval:1.8, speed:120 },
+  { time:30, interval:1.6, speed:140 },
+  { time:45, interval:1.4, speed:160 },
+  { time:60, interval:1.2, speed:180 },
+  { time:75, interval:1.0, speed:200 }
+];
+
+const TYPE_WEIGHTS = [
+  { depositor:40, borrower:35, exchanger:25, vip:0,  collector:0,  counterfeit:0  },
+  { depositor:35, borrower:30, exchanger:20, vip:5,  collector:0,  counterfeit:10 },
+  { depositor:30, borrower:25, exchanger:20, vip:5,  collector:10, counterfeit:10 },
+  { depositor:25, borrower:25, exchanger:20, vip:5,  collector:15, counterfeit:10 },
+  { depositor:25, borrower:20, exchanger:20, vip:5,  collector:15, counterfeit:15 },
+  { depositor:20, borrower:20, exchanger:20, vip:5,  collector:20, counterfeit:15 }
+];
+
+/* ============ 状态 ============ */
+const state = {
+  level: 1,
+  running: false,
+  coins: 0,
+  combo: 0,
+  bestCombo: 0,
+  lives: 3,
+  vault: VAULT_START,
+  timeLeft: 0,
+  timeTotal: 0,
+  spawnTimer: 0,
+  spawnInterval: 2.0,
+  customerSpeed: 100,
+  customers: [],
+  drag: null,
+  particles: [],
+  floats: [],
+  shake: 0,
+  phaseIndex: 0,
+  customerIdCounter: 0,
+  vaultPulse: 0,
+  comboPulse: 0,
+  coinPulse: 0,
+  gameOverFlag: false,
+  overlayOpen: false
+};
+
+/* ============ 工具 ============ */
+function getMultiplier(c){
+  if(c < 3) return 1;
+  if(c < 5) return 2;
+  if(c < 10) return 3;
+  if(c < 15) return 5;
+  return 8;
+}
+function comboColor(mult){
+  if(mult >= 8) return '#ff4040';
+  if(mult >= 5) return '#ff8800';
+  if(mult >= 3) return '#ffcc00';
+  if(mult >= 2) return '#ffdd66';
+  return '#e8d2ae';
+}
+
+/* ============ 关卡初始化 ============ */
+function initLevel(level){
+  state.level = level;
+  state.running = false;
+  state.coins = 0;
+  state.combo = 0;
+  state.bestCombo = 0;
+  state.timeLeft = level === 1 ? 45 : 90;
+  state.timeTotal = state.timeLeft;
+  state.spawnTimer = 0.8;
+  state.phaseIndex = 0;
+  state.spawnInterval = level === 1 ? 2.5 : PHASES[0].interval;
+  state.customerSpeed = level === 1 ? 80 : PHASES[0].speed;
+  state.customers = [];
+  state.drag = null;
+  state.particles = [];
+  state.floats = [];
+  state.shake = 0;
+  state.vaultPulse = 0;
+  state.comboPulse = 0;
+  state.coinPulse = 0;
+  state.gameOverFlag = false;
+  state.overlayOpen = false;
+
+  if(level === 1){
+    state.lives = 5;
+    state.vault = 10;
+  } else {
+    state.lives = 3;
+    state.vault = VAULT_START;
+  }
+  hideOverlay();
+  state.running = true;
+}
+
+/* ============ 生成顾客 ============ */
+function pickCustomerType(){
+  if(state.level === 1){
+    const arr = ['depositor','borrower','exchanger'];
+    return arr[Math.floor(Math.random() * arr.length)];
+  }
+  const w = TYPE_WEIGHTS[Math.min(state.phaseIndex, TYPE_WEIGHTS.length-1)];
+  let total = 0;
+  for(const k in w) total += w[k];
+  let r = Math.random() * total;
+  for(const k in w){ r -= w[k]; if(r <= 0) return k; }
+  return 'depositor';
+}
+
+function spawnCustomer(){
+  const type = pickCustomerType();
+  const c = {
+    id: state.customerIdCounter++,
+    type: type,
+    x: W + 30,
+    y: LANE_CY,
+    state: 'sliding',
+    bob: Math.random() * Math.PI * 2,
+    scale: 0.0
+  };
+  state.customers.push(c);
+}
+
+/* ============ 更新 ============ */
+function updateGame(dt){
+  if(!state.running) return;
+
+  state.timeLeft -= dt;
+  if(state.timeLeft <= 0){
+    state.timeLeft = 0;
+    endLevel(true);
+    return;
+  }
+
+  if(state.level === 2){
+    const elapsed = state.timeTotal - state.timeLeft;
+    let pi = 0;
+    for(let i = PHASES.length - 1; i >= 0; i--){
+      if(elapsed >= PHASES[i].time){ pi = i; break; }
+    }
+    if(pi !== state.phaseIndex){
+      state.phaseIndex = pi;
+      state.spawnInterval = PHASES[pi].interval;
+      state.customerSpeed = PHASES[pi].speed;
+    }
+  }
+
+  state.spawnTimer -= dt;
+  if(state.spawnTimer <= 0){
+    spawnCustomer();
+    state.spawnTimer = state.spawnInterval;
+  }
+
+  for(const c of state.customers){
+    c.bob += dt * 3;
+    if(c.scale < 1) c.scale = Math.min(1, c.scale + dt * 5);
+    if(c.state === 'sliding'){
+      c.x -= state.customerSpeed * dt;
+      if(c.x < -40){
+        c.state = 'escaped';
+        onEscape(c);
+      }
+    }
+  }
+
+  for(const p of state.particles){
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 600 * dt;
+    p.life -= dt;
+  }
+  state.particles = state.particles.filter(p => p.life > 0);
+
+  for(const f of state.floats){
+    f.y -= 60 * dt;
+    f.life -= dt;
+  }
+  state.floats = state.floats.filter(f => f.life > 0);
+
+  if(state.shake > 0) state.shake = Math.max(0, state.shake - dt * 5);
+  if(state.vaultPulse > 0) state.vaultPulse = Math.max(0, state.vaultPulse - dt * 3);
+  if(state.comboPulse > 0) state.comboPulse = Math.max(0, state.comboPulse - dt * 3);
+  if(state.coinPulse > 0) state.coinPulse = Math.max(0, state.coinPulse - dt * 3);
+}
+
+function onEscape(c){
+  if(c.state === 'escaped' && c.penalized) return;
+  c.penalized = true;
+  loseLife();
+  showFloat(c.x + 20, c.y, '逃走!', '#ff4040');
+  state.shake = 0.6;
+}
+
+/* ============ 失败惩罚 ============ */
+function loseLife(){
+  state.lives--;
+  state.combo = 0;
+  state.shake = 0.7;
+  if(state.lives <= 0){
+    state.lives = 0;
+    endLevel(false);
+  }
+}
+
+/* ============ 拖拽 ============ */
+function findCustomerAt(x, y){
+  for(let i = state.customers.length - 1; i >= 0; i--){
+    const c = state.customers[i];
+    if(c.state !== 'sliding') continue;
+    const r = 28;
+    if(x >= c.x - r && x <= c.x + r && y >= c.y - r && y <= c.y + r){
+      return c;
+    }
+  }
+  return null;
+}
+function deskAt(x, y){
+  if(y < DESK_Y || y > DESK_Y + DESK_H) return null;
+  const idx = Math.floor(x / 100);
+  if(idx < 0 || idx > 3) return null;
+  return DESKS[idx];
+}
+
+function handleDown(x, y){
+  if(!state.running || state.overlayOpen) return;
+  const c = findCustomerAt(x, y);
+  if(c){
+    c.state = 'dragged';
+    state.drag = { customer: c, offsetY: -30 };
+    c.x = x;
+    c.y = y + state.drag.offsetY;
+    state.customers = state.customers.filter(cc => cc !== c);
+    state.customers.push(c);
+  }
+}
+function handleMove(x, y){
+  if(!state.drag) return;
+  state.drag.customer.x = x;
+  state.drag.customer.y = y + state.drag.offsetY;
+}
+function handleUp(x, y){
+  if(!state.drag) return;
+  const c = state.drag.customer;
+  const desk = deskAt(x, y);
+  state.drag = null;
+  if(desk){
+    resolveDrop(c, desk);
+  } else {
+    c.state = 'sliding';
+    c.y = LANE_CY;
+  }
+}
+
+/* ============ 结算 ============ */
+function resolveDrop(c, desk){
+  const cfg = CUSTOMERS[c.type];
+
+  if(c.type === 'counterfeit'){
+    if(desk.id === 'reject'){
+      state.combo++;
+      state.bestCombo = Math.max(state.bestCombo, state.combo);
+      const m = getMultiplier(state.combo);
+      const earned = cfg.coins * m;
+      state.coins += earned;
+      state.coinPulse = 1;
+      showFloat(c.x, c.y - 10, '+' + earned, '#ffd700');
+      showFloat(c.x, c.y - 34, '识破假币!', '#66ff99');
+      burst(c.x, c.y, '#66ff99', 8);
+    } else {
+      state.vault = Math.max(0, state.vault - 3);
+      state.vaultPulse = 1;
+      loseLife();
+      showFloat(c.x, c.y - 10, '-3 假币!', '#ff4040');
+      burst(c.x, c.y, '#ff4040', 12);
+    }
+    c.state = 'gone';
+    return;
+  }
+
+  if(c.type === 'collector'){
+    if(desk.id === 'reject'){
+      state.combo = 0;
+      showFloat(c.x, c.y - 10, '拒绝付款', '#ffaa00');
+      c.state = 'gone';
+      return;
+    }
+    if(desk.id !== 'loan'){
+      loseLife();
+      showFloat(c.x, c.y - 10, '走错了!', '#ff4040');
+      c.state = 'gone';
+      return;
+    }
+    if(state.vault < 4){
+      loseLife();
+      showFloat(c.x, c.y - 10, '金库不足!', '#ff4040');
+      burst(c.x, c.y, '#ff4040', 10);
+      c.state = 'gone';
+      return;
+    }
+    state.vault -= 4;
+    state.vaultPulse = 1;
+    state.combo++;
+    state.bestCombo = Math.max(state.bestCombo, state.combo);
+    showFloat(c.x, c.y - 10, '已还债', '#ffaa00');
+    burst(c.x, c.y, '#ffaa00', 6);
+    c.state = 'gone';
+    return;
+  }
+
+  if(desk.id !== cfg.desk){
+    loseLife();
+    showFloat(c.x, c.y - 10, '柜台错了!', '#ff4040');
+    burst(c.x, c.y, '#ff4040', 10);
+    c.state = 'gone';
+    return;
+  }
+
+  const newVault = state.vault + cfg.vault;
+  if(newVault > VAULT_MAX){
+    state.vaultPulse = 1;
+    state.combo = 0;
+    state.shake = 0.4;
+    showFloat(c.x, c.y - 10, '金库满了!', '#ffaa00');
+    c.state = 'gone';
+    return;
+  }
+  if(newVault < 0){
+    state.vaultPulse = 1;
+    state.combo = 0;
+    state.shake = 0.4;
+    showFloat(c.x, c.y - 10, '金库空了!', '#ffaa00');
+    c.state = 'gone';
+    return;
+  }
+
+  state.vault = newVault;
+  state.vaultPulse = 1;
+  state.combo++;
+  state.bestCombo = Math.max(state.bestCombo, state.combo);
+  const m = getMultiplier(state.combo);
+  const earned = cfg.coins * m;
+  state.coins += earned;
+  state.coinPulse = 1;
+  state.comboPulse = 1;
+  showFloat(c.x, c.y - 10, '+' + earned, '#ffd700');
+  if(m > 1){
+    showFloat(c.x, c.y - 36, '×' + m, comboColor(m));
+  }
+  burst(c.x, c.y, '#ffd700', 6);
+  c.state = 'gone';
+}
+
+/* ============ 反馈 ============ */
+function showFloat(x, y, text, color){
+  state.floats.push({ x, y, text, color, life: 1.0, maxLife: 1.0 });
+}
+function burst(x, y, color, n){
+  for(let i = 0; i < n; i++){
+    const a = Math.random() * Math.PI * 2;
+    const s = 80 + Math.random() * 160;
+    state.particles.push({
+      x, y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s - 100,
+      life: 0.5 + Math.random() * 0.4,
+      maxLife: 0.9,
+      color, size: 2 + Math.random() * 3
+    });
+  }
+}
+
+/* ============ 结束 ============ */
+function endLevel(win){
+  if(!state.running) return;
+  state.running = false;
+  state.gameOverFlag = true;
+
+  if(state.level === 1){
+    setTimeout(() => {
+      showOverlay({
+        icon: '✅',
+        title: '试炼完成',
+        text: '你已掌握基本的钱庄经营。\n但真正的考验，才刚刚开始...',
+        note: '第二关的顾客更快、更狡猾、更无情。',
+        buttons: [{ text: '进入真章', primary: true, fn: () => initLevel(2) }]
+      });
+    }, 400);
+  } else {
+    const rank = 200 + Math.floor(Math.random() * 3000);
+    const isWin = state.coins >= 300;
+    setTimeout(() => {
+      showOverlay({
+        icon: isWin ? '🏆' : '💸',
+        title: isWin ? '商业霸主' : '破产了',
+        text: '本轮金币：' + state.coins,
+        note: '广东省排名：#' + rank.toLocaleString() + '\n最高连击：×' + getMultiplier(state.bestCombo) + ' (' + state.bestCombo + '连)',
+        buttons: [
+          { text: '📺 看广告·双倍金币', fn: () => fakeAd(() => {
+              state.coins *= 2;
+              hideOverlay();
+              showOverlay({
+                icon: '💰', title: '金币翻倍!',
+                text: '本轮金币：' + state.coins,
+                note: '广东省排名：#' + Math.max(1, rank - 500).toLocaleString(),
+                buttons: [{ text: '再来一局', primary: true, fn: () => initLevel(2) }]
+              });
+            }) },
+          { text: '再来一局', primary: true, fn: () => initLevel(2) }
+        ]
+      });
+    }, 400);
+  }
+}
+
+/* ============ 覆盖层 ============ */
+function showOverlay(o){
+  state.overlayOpen = true;
+  overlay.innerHTML = '';
+  overlay.classList.remove('hidden');
+  requestAnimationFrame(() => overlay.classList.add('visible'));
+  const mk = (c, t) => { const d = document.createElement('div'); d.className = c; if(t !== undefined) d.textContent = t; return d; };
+  overlay.appendChild(mk('m-icon', o.icon));
+  overlay.appendChild(mk('m-title', o.title));
+  if(o.text) overlay.appendChild(mk('m-text', o.text));
+  if(o.note) overlay.appendChild(mk('m-note', o.note));
+  (o.buttons || []).forEach(b => {
+    const btn = document.createElement('button');
+    btn.className = 'm-btn' + (b.primary ? ' primary' : '');
+    btn.textContent = b.text;
+    btn.onclick = b.fn;
+    overlay.appendChild(btn);
+  });
+}
+function hideOverlay(){
+  overlay.classList.remove('visible');
+  setTimeout(() => {
+    if(!overlay.classList.contains('visible')) overlay.classList.add('hidden');
+  }, 250);
+  state.overlayOpen = false;
+}
+function fakeAd(cb){
+  overlay.innerHTML = '';
+  overlay.classList.remove('hidden');
+  requestAnimationFrame(() => overlay.classList.add('visible'));
+  let n = 3;
+  const icon = document.createElement('div'); icon.className = 'm-icon'; icon.textContent = '📺';
+  const title = document.createElement('div'); title.className = 'm-title'; title.textContent = '广告播放中';
+  const cnt = document.createElement('div'); cnt.className = 'm-text'; cnt.textContent = n;
+  overlay.appendChild(icon); overlay.appendChild(title); overlay.appendChild(cnt);
+  const iv = setInterval(() => {
+    n--;
+    if(n <= 0){
+      clearInterval(iv);
+      hideOverlay();
+      setTimeout(cb, 260);
+    } else {
+      cnt.textContent = n;
+    }
+  }, 1000);
+}
+
+/* ============ 绘制 ============ */
+function drawBackground(){
+  ctx.clearRect(0, 0, W, H);
+  const g = ctx.createRadialGradient(W/2, H*0.30, 60, W/2, H*0.5, 480);
+  g.addColorStop(0, 'rgba(220,100,60,0.10)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawHUD(){
+  ctx.save();
+  ctx.fillStyle = 'rgba(20,10,12,0.85)';
+  ctx.fillRect(0, 0, W, HUD_H);
+  ctx.strokeStyle = 'rgba(255,200,120,0.15)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, HUD_H); ctx.lineTo(W, HUD_H); ctx.stroke();
+
+  // 金币 (左)
+  ctx.font = 'bold 20px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  const coinScale = 1 + state.coinPulse * 0.25;
+  ctx.save();
+  ctx.translate(16, HUD_H/2);
+  ctx.scale(coinScale, coinScale);
+  ctx.fillStyle = '#ffd700';
+  ctx.textAlign = 'left';
+  ctx.fillText('🪙 ' + state.coins, 0, 0);
+  ctx.restore();
+
+  // 生命 (中左)
+  let hx = 160;
+  for(let i = 0; i < (state.level === 1 ? 5 : 3); i++){
+    ctx.font = '16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = i < state.lives ? '#ff4060' : 'rgba(120,40,50,0.35)';
+    ctx.fillText('❤️', hx + i * 20, HUD_H/2);
+  }
+
+  // 连击 (中右)
+  const m = getMultiplier(state.combo);
+  const cs = 1 + state.comboPulse * 0.3;
+  ctx.save();
+  ctx.translate(290, HUD_H/2);
+  ctx.scale(cs, cs);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 16px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = comboColor(m);
+  ctx.fillText('×' + m, 0, 0);
+  ctx.restore();
+
+  // 时间 (右)
+  const secs = Math.ceil(state.timeLeft);
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 18px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = secs <= 10 ? '#ff4040' : '#f0d8a8';
+  ctx.fillText(secs + 's', W - 16, HUD_H/2);
+
+  ctx.restore();
+}
+
+function drawVault(){
+  const y0 = VAULT_Y + 8;
+  // 标题
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 14px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = '#d9c4a4';
+  ctx.fillText('金库', 16, y0);
+  const ratio = state.vault / VAULT_MAX;
+  ctx.fillStyle = ratio > 0.85 ? '#ff4040' : ratio < 0.2 ? '#ff8800' : '#ffcf6b';
+  ctx.textAlign = 'right';
+  ctx.fillText(state.vault + ' / ' + VAULT_MAX, W - 16, y0);
+  ctx.restore();
+
+  // 15 个银锭：5列 × 3行
+  const startX = 22, startY = y0 + 22;
+  const cellW = (W - 44) / 5;
+  const cellH = 26;
+  const gap = 4;
+  for(let i = 0; i < VAULT_MAX; i++){
+    const col = i % 5;
+    const row = Math.floor(i / 5);
+    const bx = startX + col * cellW;
+    const by = startY + row * (cellH + gap);
+    const filled = i < state.vault;
+    const pulse = state.vaultPulse * 0.3;
+
+    ctx.save();
+    if(filled){
+      // 银锭渐变
+      const g = ctx.createLinearGradient(bx, by, bx, by + cellH);
+      g.addColorStop(0, '#f5f0e8');
+      g.addColorStop(0.5, '#c8c8d0');
+      g.addColorStop(1, '#8a8a95');
+      ctx.fillStyle = g;
+      ctx.shadowColor = 'rgba(200,220,255,' + (0.4 + pulse) + ')';
+      ctx.shadowBlur = 8 + pulse * 20;
+      roundRect(bx + 2, by, cellW - 8, cellH, 5);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      // 高光
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      roundRect(bx + 4, by + 2, cellW - 12, 4, 2);
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = 'rgba(200,180,140,0.2)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      roundRect(bx + 2, by, cellW - 8, cellH, 5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+}
+
+function roundRect(x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawCustomers(){
+  for(const c of state.customers){
+    if(c.state === 'gone') continue;
+    const cfg = CUSTOMERS[c.type];
+    let cx = c.x;
+    let cy = c.y;
+    if(c.state === 'sliding') cy += Math.sin(c.bob) * 3;
+
+    // 即将逃走警告
+    const escaping = c.state === 'sliding' && c.x < 80;
+    const warn = escaping ? (Math.sin(performance.now() * 0.02) * 0.5 + 0.5) : 0;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    const sc = c.scale * (c.state === 'dragged' ? 1.3 : 1.0);
+    ctx.scale(sc, sc);
+
+    // 光晕
+    if(c.state === 'dragged'){
+      ctx.shadowColor = 'rgba(255,220,140,0.9)';
+      ctx.shadowBlur = 20;
+    } else if(warn > 0.1){
+      ctx.shadowColor = 'rgba(255,60,60,' + warn + ')';
+      ctx.shadowBlur = 16 * warn;
+    }
+
+    // 顾客背景圆
+    const bg = ctx.createRadialGradient(-6, -8, 4, 0, 0, 30);
+    bg.addColorStop(0, escaping ? 'rgba(255,180,180,0.95)' : 'rgba(255,240,220,0.95)');
+    bg.addColorStop(1, escaping ? 'rgba(200,60,60,0.9)' : 'rgba(180,140,100,0.85)');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 边框
+    ctx.strokeStyle = c.type === 'counterfeit' ? 'rgba(255,80,120,0.8)' : 'rgba(255,200,120,0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 26, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 假币特殊标记：红点
+    if(c.type === 'counterfeit'){
+      ctx.fillStyle = '#ff2040';
+      ctx.beginPath();
+      ctx.arc(18, -18, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // emoji
+    ctx.font = '28px serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(cfg.emoji, 0, 1);
+
+    // 名称
+    ctx.font = 'bold 11px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = escaping ? '#ff6060' : '#fff';
+    ctx.shadowColor = 'rgba(0,0,0,0.8)';
+    ctx.shadowBlur = 3;
+    ctx.fillText(cfg.name, 0, 38);
+
+    ctx.restore();
+  }
+}
+
+function drawDesks(){
+  ctx.save();
+  const dragging = state.drag !== null;
+  const hoverDesk = dragging ? deskAt(state.drag.customer.x, state.drag.customer.y + 30) : null;
+
+  for(const d of DESKS){
+    const dx = d.x + 4;
+    const dy = DESK_Y;
+    const dw = d.w - 8;
+    const dh = DESK_H - 12;
+
+    const isHover = hoverDesk && hoverDesk.id === d.id;
+
+    ctx.save();
+    // 桌面背景
+    const g = ctx.createLinearGradient(dx, dy, dx, dy + dh);
+    if(isHover){
+      g.addColorStop(0, 'rgba(255,220,140,0.95)');
+      g.addColorStop(1, 'rgba(220,160,60,0.95)');
+      ctx.shadowColor = 'rgba(255,220,140,0.9)';
+      ctx.shadowBlur = 24;
+    } else {
+      g.addColorStop(0, hexA(d.color, 0.25));
+      g.addColorStop(1, hexA(d.color, 0.10));
+    }
+    ctx.fillStyle = g;
+    roundRect(dx, dy, dw, dh, 14);
+    ctx.fill();
+
+    ctx.strokeStyle = isHover ? '#fff5cc' : 'rgba(255,200,120,0.35)';
+    ctx.lineWidth = isHover ? 2.5 : 1.5;
+    roundRect(dx, dy, dw, dh, 14);
+    ctx.stroke();
+    ctx.restore();
+
+    // 图标
+    ctx.font = '30px serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(d.emoji, dx + dw/2, dy + dh * 0.36);
+
+    // 名称
+    ctx.font = 'bold 16px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = isHover ? '#1a0d05' : '#f0d8a8';
+    ctx.fillText(d.name, dx + dw/2, dy + dh * 0.76);
+  }
+  ctx.restore();
+}
+
+function hexA(hex, a){
+  const h = hex.replace('#','');
+  const r = parseInt(h.substr(0,2),16);
+  const g = parseInt(h.substr(2,2),16);
+  const b = parseInt(h.substr(4,2),16);
+  return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
+}
+
+function drawFloats(){
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for(const f of state.floats){
+    const a = Math.min(1, f.life / f.maxLife * 1.5);
+    ctx.globalAlpha = a;
+    ctx.font = 'bold 20px "PingFang SC","Microsoft YaHei",sans-serif';
+    ctx.fillStyle = f.color;
+    ctx.shadowColor = 'rgba(0,0,0,0.7)';
+    ctx.shadowBlur = 4;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.restore();
+}
+
+function drawParticles(){
+  ctx.save();
+  for(const p of state.particles){
+    const a = p.life / p.maxLife;
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function render(){
+  ctx.save();
+  if(state.shake > 0){
+    const s = state.shake * 6;
+    ctx.translate((Math.random()-0.5) * s, (Math.random()-0.5) * s);
+  }
+  drawBackground();
+  drawHUD();
+  drawVault();
+  drawCustomers();
+  drawDesks();
+  drawFloats();
+  drawParticles();
+  ctx.restore();
+}
+
+/* ============ 输入 ============ */
+function pointerPos(e){
+  const r = cv.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * (W / r.width),
+    y: (e.clientY - r.top)  * (H / r.height)
+  };
+}
+cv.addEventListener('pointerdown', e => {
+  const p = pointerPos(e);
+  handleDown(p.x, p.y);
+  try { cv.setPointerCapture(e.pointerId); } catch(_){}
+  e.preventDefault();
+});
+cv.addEventListener('pointermove', e => {
+  const p = pointerPos(e);
+  handleMove(p.x, p.y);
+  e.preventDefault();
+});
+cv.addEventListener('pointerup', e => {
+  const p = pointerPos(e);
+  handleUp(p.x, p.y);
+  e.preventDefault();
+});
+cv.addEventListener('pointercancel', e => {
+  if(state.drag){
+    state.drag.customer.state = 'sliding';
+    state.drag.customer.y = LANE_CY;
+    state.drag = null;
+  }
+});
+
+/* ============ 主循环 ============ */
+let lastT = 0;
+function loop(now){
+  if(!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if(dt > 0.1) dt = 0.1;
+
+  if(state.running) updateGame(dt);
+
+  // 清理已消失的顾客
+  state.customers = state.customers.filter(c => c.state !== 'gone');
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+/* ============ 屏幕适配 ============ */
+function fit(){
+  const s = Math.min(window.innerWidth / 400, window.innerHeight / 660);
+  document.getElementById('app').style.transform = 'scale(' + s + ')';
+}
+window.addEventListener('resize', fit);
+fit();
+
+/* ============ 启动 ============ */
+showOverlay({
+  icon: '🏦',
+  title: '钱庄风云',
+  text: '拖动顾客到正确的柜台\n金库有限，小心经营',
+  note: '试炼关：3 种顾客，不会真正失败',
+  buttons: [{ text: '开始试炼', primary: true, fn: () => initLevel(1) }]
+});
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
